@@ -30,6 +30,10 @@ register-codec [
 	title: "Extensible Binary Meta Language"
 	suffixes: [%.mkv %.mka %.mks %.mk3d %.webm %.weba %.ebml]
 
+	identify: func [data [binary!]][
+		parse data [#{1A45DFA3} to end] ;; starts with the EBML header
+	]
+
 	decode: function [
 		data [binary! file! url!]
 	][
@@ -382,10 +386,10 @@ register-codec [
 						value: switch/default len [
 							0 [0.0]
 							4 [binary/read data 'F32BE]
-							8 [binary/read data 'F64BE]
-						][ fail ajoin ["Invalid EBML float size: " len] ]
+							8 [to decimal! copy/part data 8]
+						][ do make error! ajoin ["Invalid EBML float size: " len] ]
 					]
-				][ fail ajoin ["Invalid EBML value type: " mold/flat spec/1] ]
+				][ do make error! ajoin ["Invalid EBML value type: " mold/flat spec/1] ]
 				id: to set-word! spec/2
 			][
 				value: copy/part data len

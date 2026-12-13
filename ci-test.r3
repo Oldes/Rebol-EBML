@@ -118,6 +118,9 @@ group "Codec surface"
 --test-- "decode is a function"             [function? :ebml/decode]
 --test-- "encode is a function"             [function? :ebml/encode]
 --test-- "element names map to their ids"   [is? ebml/element-ids/Segment 0#08538067]
+--test-- "the codec identifies EBML data"   [did ebml/identify #{1A45DFA39F4286810142F78101}]
+--test-- "the codec does not identify a PNG" [not ebml/identify #{89504E470D0A1A0A}]
+--test-- "the codec does not identify empty data" [not ebml/identify #{}]
 
 ;;=============================================================================
 group "Element table"
