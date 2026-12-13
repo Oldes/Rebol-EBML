@@ -259,6 +259,11 @@ group "Strings, binaries and dates"
 --test-- "a date round trips"          [is? round-trip [DateUTC: 13-Dec-2026/12:00] [DateUTC: 13-Dec-2026/12:00]]
 --test-- "the date epoch is 2001-01-01" [is? ebml/decode #{44618800000000000000} [DateUTC: 1-Jan-2001/0:00]]
 --test-- "a 8-byte float is decoded"   [is? ebml/decode #{4489883FF0000000000000} [Duration: 1.0]]
+;; libwebm writes the segment Duration as a 4-byte float.
+--test-- "a 4-byte float is decoded"   [is? ebml/decode #{4489843F800000} [Duration: 1.0]]
+--test-- "a 4-byte float keeps its fraction" [is? ebml/decode #{44898444FA1000} [Duration: 2000.5]]
+--test-- "a zero-length float is 0.0"  [is? ebml/decode #{448980} [Duration: 0.0]]
+--rejects-- "a float of 3 bytes"       [ebml/decode #{448983000000}]
 --test-- "a decimal round trips"       [is? round-trip [Duration: 2000.5] [Duration: 2000.5]]
 
 ;;=============================================================================

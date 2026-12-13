@@ -379,9 +379,13 @@ register-codec [
 						value: 2001-01-01/0:0 + to time! ((to integer! copy/part data len) / 1000000000)
 					]
 					f! [
-						value: to decimal! copy/part data len
+						value: switch/default len [
+							0 [0.0]
+							4 [binary/read data 'F32BE]
+							8 [binary/read data 'F64BE]
+						][ fail ajoin ["Invalid EBML float size: " len] ]
 					]
-				][ do make error! ajoin ["Invalid EBML value type: " mold/flat spec/1] ]
+				][ fail ajoin ["Invalid EBML value type: " mold/flat spec/1] ]
 				id: to set-word! spec/2
 			][
 				value: copy/part data len
