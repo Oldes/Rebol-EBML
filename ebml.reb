@@ -321,7 +321,6 @@ register-codec [
 		0#3E9A         [u! SignatureHash              ] ;; Hash algorithm used (1=SHA1-160, 2=MD5).
 		0#3EA5         [b! SignaturePublicKey         ] ;; The public key to use with the algorithm (in the case of a PKI-based signature).
 		0#3EB5         [n! Signature                  ] ;; The signature of the data.
-		0#7670         [n! Projection                 ]
 		0#0B538667     [m! SignatureSlot              ] ;; Contain signature of some (coming) elements in the stream.
 	]
 

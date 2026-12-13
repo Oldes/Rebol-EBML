@@ -120,6 +120,23 @@ group "Codec surface"
 --test-- "element names map to their ids"   [is? ebml/element-ids/Segment 0#08538067]
 
 ;;=============================================================================
+group "Element table"
+;;=============================================================================
+
+;; Every name must belong to one id only - a repeated name makes the
+;; encoder write the id of whichever entry came last.
+--test-- "element names are unique" [
+	names: collect [foreach [id spec] ebml/elements [keep spec/2]]
+	dups: collect [foreach name unique names [if 1 < length? collect [foreach n names [if n = name [keep n]]] [keep name]]]
+	any [empty? dups  reform ["repeated:" mold dups]]
+]
+--test-- "every name maps back to its own id" [
+	bad: collect [foreach [id spec] ebml/elements [unless id = ebml/element-ids/(spec/2) [keep spec/2]]]
+	any [empty? bad  reform ["wrong:" mold bad]]
+]
+--test-- "Projection is written with its id 0x7670" [is? ebml/encode [Projection: []] #{767080}]
+
+;;=============================================================================
 group "Header"
 ;;=============================================================================
 
