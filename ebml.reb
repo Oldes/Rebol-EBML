@@ -17,7 +17,7 @@ REBOL [
 		https://www.matroska.org/technical/elements.html
 		https://raw.githubusercontent.com/ietf-wg-cellar/matroska-specification/master/ebml_matroska.xml
 	]
-	Needs: 3.17.1 ;; Uses VINT Bincode type
+	Needs: 3.22.23 ;; Uses BinCode context fields (index, length)
 ]
 
 ;@@TODO: provide also a scheme!
@@ -42,11 +42,245 @@ register-codec [
 	]
 	encode: function[data [block!]][
 		out: make binary! 1000
-		foreach [id value] data [
-			append out encode-ebml :id :value
-		]
+		foreach [id value] data [encode-ebml out :id :value]
 		out
 	]
+	av1-to-webm: function [
+		"Wraps an AV1 low overhead bitstream (OBUs) into a WebM file"
+		data [binary!] "AV1 OBUs, each frame starting with a temporal delimiter"
+		/fps rate [number!] "Frames per second (default 30)"
+	][
+		rate: any [rate 30]
+		frame-ms: 1000.0 / rate
+		units:  read-av1-temporal-units data
+		seq:    units/1
+		frames: units/3
+		header: read-av1-sequence-header units/2
+		config: header/1  width: header/2  height: header/3
+
+		info: encode compose/deep [
+			Info: [
+				TimestampScale: 1000000  ;; milliseconds
+				Duration:   (frame-ms * ((length? frames) / 2))
+				MuxingApp:  "Rebol/EBML"
+				WritingApp: "Rebol/EBML"
+			]
+		]
+		tracks: encode compose/deep [
+			Tracks: [
+				TrackEntry: [
+					TrackNumber:     1
+					TrackUID:        1
+					TrackType:       1  ;; video
+					FlagLacing:      0
+					CodecID:         "V_AV1"
+					CodecPrivate:    (append config seq)
+					DefaultDuration: (to integer! round 1000000000.0 / rate)
+					Video: [
+						PixelWidth:  (width)
+						PixelHeight: (height)
+					]
+				]
+			]
+		]
+
+		;; A new cluster starts at each key frame (and after 30 seconds, as the
+		;; times of its blocks are 16-bit).
+		clusters: copy []  ;; [time [Timestamp: time SimpleBlock: ...] ...]
+		cluster-time: none
+		n: 0
+		foreach [key? tu] frames [
+			time: to integer! round n * frame-ms
+			if any [key?  none? cluster-time  time - cluster-time > 30000][
+				cluster-time: time
+				append/only append clusters time cluster: reduce [quote Timestamp: time]
+			]
+			rel:   time - cluster-time
+			flags: either key? [128][0]
+			block: make binary! 4 + length? tu
+			binary/write block [
+				VINT 1      ;; the track number
+				SI16 :rel   ;; the time in the cluster
+				UI8  :flags
+				:tu
+			]
+			append append cluster quote SimpleBlock: block
+			n: n + 1
+		]
+
+		;; The positions are relative to the start of the Segment's data. The
+		;; seek head comes first, and its size does not depend on them.
+		seek-size: length? av1-seek-head 0 0 0
+		pos: seek-size + (length? info) + length? tracks
+		body: make binary! length? data
+		cues: copy []
+		foreach [time cluster] clusters [
+			append cues compose/deep [
+				CuePoint: [
+					CueTime: (time)
+					CueTrackPositions: [CueTrack: 1  CueClusterPosition: (pos)]
+				]
+			]
+			append body bin: encode reduce [quote Cluster: cluster]
+			pos: pos + length? bin
+		]
+
+		encode compose [
+			EBMLheader: [
+				EBMLVersion:        1
+				EBMLReadVersion:    1
+				EBMLMaxIDLength:    4
+				EBMLMaxSizeLength:  8
+				DocType:            "webm"
+				DocTypeVersion:     4
+				DocTypeReadVersion: 2
+			]
+			Segment: (rejoin [
+				av1-seek-head seek-size  seek-size + length? info  pos
+				info
+				tracks
+				body
+				encode reduce [quote Cues: cues]
+			])
+		]
+	]
+
+	;; Splits an AV1 low overhead bitstream into temporal units (frames),
+	;; leaving out their temporal delimiters. Returns the first sequence
+	;; header OBU, its payload, and the units: [key? data ...]
+	read-av1-temporal-units: function [data [binary!]][
+		bin: binary data
+		frames: copy []
+		seq: seq-data: unit: key?: none
+		reduced?: false
+		while [0 < bin/length][
+			binary/read bin [start: INDEX  header: UI8]
+			type: (header >> 3) and 15
+			if 0 <> (header and 4) [binary/read bin [SKIP 1]]  ;; the extension
+			size: either 0 <> (header and 2) [
+				binary/read bin 'ENCODEDU64                    ;; leb128
+			][	bin/length ]                                   ;; the last one, without a size
+			pos: bin/index
+			bin/index: start
+			obu: binary/read bin pos - start + size
+			payload: skip obu pos - start
+			either type = 2 [
+				;; a temporal delimiter starts a new unit
+				if unit [repend frames [did key? unit]]
+				unit: make binary! 1000
+				key?: none
+			][
+				unless unit [fail "AV1 data must start with a temporal delimiter"]
+				if all [type = 1  none? seq][
+					seq: obu  seq-data: payload
+					reduced?: 0 <> (payload/1 and 8)         ;; reduced_still_picture_header
+				]
+				;; the first frame header of the unit tells if it is a key frame:
+				;; show_existing_frame = 0, frame_type = KEY_FRAME, show_frame = 1
+				if all [none? key?  find [3 6] type  not empty? payload][
+					key?: any [reduced?  16 = (payload/1 and 240)]
+				]
+				append unit obu
+			]
+		]
+		if unit [repend frames [did key? unit]]
+		unless seq [fail "AV1 data without a sequence header"]
+		reduce [seq seq-data frames]
+	]
+
+	;; Reads the fields of an AV1 sequence header needed for the codec
+	;; configuration record (av1C, without the configOBUs) and the video size.
+	;; Returns: [config width height]
+	read-av1-sequence-header: function [data [binary!] "The payload of the OBU"][
+		bits: binary data
+		f: func [n][binary/read/with bits 'UB n]
+		uvlc: func [/local zeros][
+			zeros: 0
+			while [0 = f 1][zeros: zeros + 1]
+			either zeros >= 32 [(1 << 32) - 1][(f zeros) + (1 << zeros) - 1]
+		]
+		profile: f 3
+		f 1                                    ;; still_picture
+		either 1 = reduced: f 1 [
+			level: f 5  tier: 0
+		][
+			decoder-model?: false
+			if 1 = f 1 [                       ;; timing_info_present_flag
+				f 32  f 32                     ;; num_units_in_display_tick, time_scale
+				if 1 = f 1 [uvlc]              ;; num_ticks_per_picture_minus_1
+				if decoder-model?: 1 = f 1 [
+					delay-bits: 1 + f 5        ;; buffer_delay_length_minus_1
+					f 32  f 5  f 5
+				]
+			]
+			display-delay?: 1 = f 1
+			repeat i 1 + f 5 [                 ;; operating points
+				f 12                           ;; operating_point_idc
+				lvl: f 5
+				tr: either lvl > 7 [f 1][0]
+				if i = 1 [level: lvl  tier: tr]
+				if all [decoder-model?  1 = f 1][f delay-bits  f delay-bits  f 1]
+				if all [display-delay?  1 = f 1][f 4]
+			]
+		]
+		width-bits:  1 + f 4
+		height-bits: 1 + f 4
+		width:  1 + f width-bits
+		height: 1 + f height-bits
+		if all [reduced = 0  1 = f 1][f 4  f 3]    ;; frame ids
+		f 3                                    ;; 128x128 superblock, filter intra, intra edge filter
+		if reduced = 0 [
+			f 4                                ;; interintra, masked compound, warped motion, dual filter
+			if order-hint?: 1 = f 1 [f 2]      ;; jnt_comp, ref_frame_mvs
+			screen-content: either 1 = f 1 [2][f 1]
+			if all [screen-content > 0  0 = f 1][f 1]  ;; integer mv
+			if order-hint? [f 3]               ;; order_hint_bits_minus_1
+		]
+		f 3                                    ;; superres, cdef, restoration
+		;; color_config
+		high: f 1
+		twelve: either all [profile = 2  high = 1][f 1][0]
+		mono: either profile = 1 [0][f 1]
+		primaries: transfer: matrix: 2         ;; unspecified
+		if 1 = f 1 [primaries: f 8  transfer: f 8  matrix: f 8]
+		ssx: ssy: 1  position: 0
+		case [
+			mono = 1 []
+			all [primaries = 1  transfer = 13  matrix = 0][ssx: ssy: 0]  ;; sRGB
+			true [
+				f 1                            ;; color_range
+				case [
+					profile = 0 []
+					profile = 1 [ssx: ssy: 0]
+					twelve = 1  [ssx: f 1  ssy: either ssx = 1 [f 1][0]]
+					true        [ssy: 0]
+				]
+				if all [ssx = 1  ssy = 1][position: f 2]
+			]
+		]
+		config: make binary! 64
+		binary/write config [
+			UB 1 1  UB 7 1                     ;; marker, version
+			UB 3 :profile  UB 5 :level
+			UB 1 :tier  UB 1 :high  UB 1 :twelve  UB 1 :mono
+			UB 1 :ssx  UB 1 :ssy  UB 2 :position
+			UI8 0                              ;; no initial presentation delay
+		]
+		reduce [config width height]
+	]
+
+	;; A seek head pointing to the Info, Tracks and Cues. The positions are
+	;; written on 4 bytes, so its size does not depend on them.
+	av1-seek-head: function [info [integer!] tracks [integer!] cues [integer!]][
+		encode reduce [quote SeekHead: collect [
+			foreach [id pos] reduce [#{1549A966} info  #{1654AE6B} tracks  #{1C53BB6B} cues][
+				position: make binary! 4
+				binary/write position [UI32 :pos]
+				keep reduce [quote Seek: reduce [quote SeekID: id  quote SeekPosition: position]]
+			]
+		]]
+	]
+
 	elements: make map! [
 		0#02F2         [u! EBMLMaxIDLength            ]
 		0#02F3         [u! EBMLMaxSizeLength          ]
@@ -353,8 +587,8 @@ register-codec [
 			debug?:   system/options/log/ebml > 1
 			while [
 				all [
-					0 < binary/read bin 'length?
-					any [none? end  end > binary/read bin 'index]
+					0 < bin/length
+					any [none? end  end > bin/index]
 				]
 			][
 				binary/read bin [
@@ -367,7 +601,7 @@ register-codec [
 				]
 				;; the element which ends an element of unknown size is left for the parent
 				if all [stop  find stop id] [
-					binary/read bin [AT :start]
+					bin/index: start
 					break
 				]
 				;; all ones in the size mean an unknown size (a live stream)
@@ -418,10 +652,10 @@ register-codec [
 				;; read over its end
 				unless unknown? [
 					next-pos: pos + len
-					if next-pos < binary/read bin 'index [
-						sys/log/error 'EBML [as-red "[EBML] Read over limit! " binary/read bin 'index #">" next-pos]
+					if next-pos < bin/index [
+						sys/log/error 'EBML [as-red "[EBML] Read over limit! " bin/index #">" next-pos]
 					]
-					binary/read bin [AT :next-pos]
+					bin/index: next-pos
 				]
 				append/only append out id value
 				if all [verbose? value not block? value] [print mold/flat/part value 60]
@@ -449,7 +683,8 @@ register-codec [
 		0#0254C367 ;; Tags
 	]
 
-	encode-ebml: function[id [integer! any-word!] value][
+	;; Appends the element to `out`.
+	encode-ebml: function[out [binary!] id [integer! any-word!] value][
 		unless integer? id [
 			unless spec: element-ids/:id [
 				fail ajoin ["Unknown EBML element: " mold id]
@@ -459,6 +694,19 @@ register-codec [
 		;; The value is converted to the type the element is defined with;
 		;; a binary is always written as it is.
 		type: all [spec: elements/:id  spec/1]
+		if all [block? :value  any [type = 'm!  none? type]][
+			;; A master element's size is known only after its children are
+			;; written, so they go after a space reserved for the header (the
+			;; longest one: 4 bytes of the id and 8 of the size), and the unused
+			;; part of it is removed then. The whole document is one buffer.
+			start: tail out
+			append/dup out 0 12
+			foreach [child-id child] value [encode-ebml out :child-id :child]
+			len: (length? out) - (index? start) - 11
+			ctx: binary/write start [VINT :id VINT :len]
+			remove/part at out ctx/index-write (index? start) + 12 - ctx/index-write  ;; index-write is absolute
+			exit
+		]
 		bin: either binary? :value [value][
 			switch/default type [
 				u! [all [
@@ -473,13 +721,12 @@ register-codec [
 				f! [all [number? :value  to binary! to decimal! value]]
 				s! [all [string? :value  to binary! value]]
 				d! [all [date? :value  to binary! (((to integer! value) - 978307200) * 1000000000)]]
-				m! [all [block? :value  encode value]]
+				m! [none]  ;; a block is handled above
 			][
 				;; binary types and elements missing from the table: by the value
 				switch type?/word :value [
 					integer! [ either zero? value [#{00}][trim/head to binary! value] ]
 					string!  [ to binary! value ]
-					block!   [ encode value ]
 					date!    [ to binary! (((to integer! value) - 978307200) * 1000000000)]
 					decimal! [ to binary! value ]
 				]
@@ -491,9 +738,7 @@ register-codec [
 			]
 		]
 		len: length? bin
-		out: binary len + 20
-		binary/write out [VINT :id VINT :len BYTES :bin]
-		out/buffer
+		binary/write tail out [VINT :id VINT :len :bin]
 	]
 
 	;; The shortest two's complement form of a signed integer.

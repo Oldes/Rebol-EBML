@@ -292,6 +292,44 @@ foreach [size size-bytes] [
 	]
 ]
 
+;; A master element's header is written into a space reserved in front of its
+;; children, so its size must come out minimal there too. The child is
+;; 1 byte of id + its size + the data.
+foreach [size size-bytes] [
+	0     #{80}
+	126   #{FE}
+	127   #{407F}
+	16382 #{7FFE}
+	16383 #{203FFF}
+][
+	block: either size = 0 [[]][
+		data: append/dup make binary! size 0 size - 1 - either size < 128 [1][2]
+		compose [SimpleBlock: (data)]
+	]
+	--test-- ajoin ["a master element of " size " bytes has the size " mold size-bytes] compose/deep [
+		bin: ebml/encode [Cluster: [(block)]]
+		all [
+			is? copy/part bin 4 #{1F43B675}
+			is? copy/part skip bin 4 (length? size-bytes) (size-bytes)
+			is? length? bin 4 + (length? size-bytes) + (size)
+		]
+	]
+	--test-- ajoin ["a master element of " size " bytes round trips"] compose/deep [
+		is? round-trip [Cluster: [(block)]] [Cluster: [(block)]]
+	]
+]
+--test-- "masters in masters with large children round trip" [
+	data: append/dup make binary! 20000 1 20000
+	doc: compose/deep [
+		Segment: [
+			Cluster: [Timestamp: 0  SimpleBlock: (data)  BlockGroup: [Block: (data)]]
+			Cluster: [Timestamp: 1000]
+		]
+	]
+	is? round-trip doc doc
+]
+--rejects-- "a string for a master element" [ebml/encode [Segment: "abc"]]
+
 ;;=============================================================================
 group "Nesting"
 ;;=============================================================================
@@ -406,6 +444,120 @@ tmp-file: %ci-test-tmp.webm
 ]
 --test-- "load reads it back" [is? load tmp-file document]
 attempt [delete tmp-file]
+
+;;=============================================================================
+group "AV1 in WebM"
+;;=============================================================================
+
+;; Values of the children named `name` of a decoded master element.
+children: func [block [block!] name [word!] /local out][
+	out: copy []
+	foreach [key value] block [if name = to word! key [append/only out value]]
+	out
+]
+;; Where the Segment's data starts in the file (the base of its positions).
+segment-start: func [webm [binary!] /local b][
+	b: binary webm
+	b/index: index? find webm #{18538067}
+	binary/read b [VINT VINT]  ;; the id and the size
+	b/index
+]
+
+;; Sequence headers made by SVT-AV1 for 160x96 (8-bit and 10-bit 4:2:0).
+seq-8:  #{0A0B020000051DA7EF895F2008}
+seq-10: #{0A0B020000051DA7EF895F2808}
+td:     #{1200}
+key:    #{320110}  ;; OBU_FRAME: show_existing_frame 0, KEY_FRAME, show_frame 1
+inter:  #{320130}  ;; OBU_FRAME: INTER_FRAME, show_frame 1
+hidden: #{320120}  ;; OBU_FRAME: INTER_FRAME, not shown (an alt-ref)
+av1: rejoin [td seq-8 key  td hidden inter  td seq-8 key]
+
+--test-- "AV1 data is muxed into WebM" [
+	all [binary? webm: ebml/av1-to-webm av1  ebml/identify webm]
+]
+data: ebml/decode webm
+track: data/Segment/Tracks/TrackEntry
+blocks: collect [foreach cluster children data/Segment 'Cluster [keep children cluster 'SimpleBlock]]
+--test-- "the DocType is webm"            [is? data/EBMLheader/DocType "webm"]
+--test-- "the codec is V_AV1"             [is? track/CodecID "V_AV1"]
+--test-- "the video size is from the sequence header" [
+	is? reduce [track/Video/PixelWidth track/Video/PixelHeight] [160 96]
+]
+--test-- "CodecPrivate is av1C with the sequence header" [
+	is? track/CodecPrivate join #{81000C00} seq-8
+]
+--test-- "av1C of a 10-bit stream" [
+	data10: ebml/decode ebml/av1-to-webm rejoin [td seq-10 key]
+	is? copy/part data10/Segment/Tracks/TrackEntry/CodecPrivate 4 #{81004C00}
+]
+--test-- "a block for each temporal unit" [is? length? blocks 3]
+--test-- "a block is the unit without its temporal delimiter" [
+	is? blocks/1 rejoin [#{81 0000 80} seq-8 key]
+]
+--test-- "a unit keeps its hidden frames" [is? blocks/2 rejoin [#{81 0021 00} hidden inter]]
+--test-- "30 fps by default" [
+	all [
+		is? track/DefaultDuration 33333333
+		is? data/Segment/Info/Duration 100.0
+	]
+]
+--test-- "a cluster starts at each key frame" [
+	is? collect [foreach c children data/Segment 'Cluster [keep c/Timestamp]] [0 67]
+]
+--test-- "the fps can be set" [
+	data24: ebml/decode ebml/av1-to-webm/fps av1 24
+	all [
+		is? data24/Segment/Tracks/TrackEntry/DefaultDuration 41666667
+		is? data24/Segment/Info/Duration 125.0
+		is? data24/Segment/Cluster/SimpleBlock #{810000800A0B020000051DA7EF895F2008320110}
+	]
+]
+--test-- "the cues point to the clusters" [
+	start: segment-start webm
+	all collect [
+		foreach point children data/Segment/Cues 'CuePoint [
+			keep #{1F43B675} == copy/part at webm start + point/CueTrackPositions/CueClusterPosition 4
+		]
+		keep is? length? children data/Segment/Cues 'CuePoint 2
+	]
+]
+--test-- "the seek head points to Info, Tracks and Cues" [
+	start: segment-start webm
+	all collect [
+		foreach seek children data/Segment/SeekHead 'Seek [
+			keep seek/SeekID == copy/part at webm start + seek/SeekPosition 4
+		]
+		keep is? collect [foreach s children data/Segment/SeekHead 'Seek [keep s/SeekID]] [#{1549A966} #{1654AE6B} #{1C53BB6B}]
+	]
+]
+--rejects-- "AV1 data not starting with a temporal delimiter" [ebml/av1-to-webm rejoin [seq-8 key]]
+--rejects-- "AV1 data without a sequence header" [ebml/av1-to-webm rejoin [td key]]
+--rejects-- "a truncated OBU"                    [ebml/av1-to-webm rejoin [td seq-8 #{3205}]]
+
+;; A real stream: 48 frames of a square moving in a circle, encoded with
+;; SVT-AV1 (keyint 24, so with hidden frames and show_existing_frame).
+sample-av1: %assets/svt-160x96-24fps.obu
+either exists? sample-av1 [
+	--test-- "the AV1 sample is muxed" [binary? video: ebml/av1-to-webm/fps read sample-av1 24]
+	data: ebml/decode video
+	clusters: children data/Segment 'Cluster
+	blocks: collect [foreach cluster clusters [keep children cluster 'SimpleBlock]]
+	--test-- "a block for each of its 48 frames" [is? length? blocks 48]
+	--test-- "its key frames start the 2 clusters" [
+		all [
+			is? collect [foreach c clusters [keep c/Timestamp]] [0 1000]
+			is? collect [repeat i 48 [if 128 = blocks/:i/4 [keep i]]] [1 25]
+		]
+	]
+	--test-- "its last frame is at 1958 ms" [
+		is? binary/read at last blocks 2 'SI16 958
+	]
+	write %video.webm video
+	print as-yellow "Saved for a visual check:"
+	print ["   " to-local-file clean-path %video.webm ajoin ["(" length? video " bytes)"]]
+][
+	--skip-- "the AV1 sample (no assets/svt-160x96-24fps.obu)"
+]
 
 ;;=============================================================================
 group "Real file"
