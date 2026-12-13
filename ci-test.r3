@@ -260,7 +260,9 @@ group "Strings, binaries and dates"
 --test-- "a binary round trips"        [is? round-trip [SimpleBlock: #{8100000102}] [SimpleBlock: #{8100000102}]]
 --test-- "an empty binary round trips" [is? round-trip [SimpleBlock: #{}] [SimpleBlock: #{}]]
 --test-- "a date round trips"          [is? round-trip [DateUTC: 13-Dec-2026/12:00] [DateUTC: 13-Dec-2026/12:00]]
---test-- "the date epoch is 2001-01-01" [is? ebml/decode #{44618800000000000000} [DateUTC: 1-Jan-2001/0:00]]
+--test-- "the date epoch is 2001-01-01" [is? ebml/decode #{4461880000000000000000} [DateUTC: 1-Jan-2001/0:00]]
+--rejects-- "a date of 7 bytes"        [ebml/decode #{446187000000000000000000}]
+--rejects-- "an element longer than the data" [ebml/decode #{4489883FF00000}]
 --test-- "a 8-byte float is decoded"   [is? ebml/decode #{4489883FF0000000000000} [Duration: 1.0]]
 ;; libwebm writes the segment Duration as a 4-byte float.
 --test-- "a 4-byte float is decoded"   [is? ebml/decode #{4489843F800000} [Duration: 1.0]]

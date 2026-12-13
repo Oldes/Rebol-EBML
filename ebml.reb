@@ -333,108 +333,103 @@ register-codec [
 
 	decode-ebml: function/with [
 		data [binary!]
-		/part limit [integer!]  "Number of bytes to decode"
-		/until stop [block!]    "Ids of the elements which end an element of unknown size"
 	][
-		if part [limit: limit + index? data]
-		;? limit
-		out: make block! 8
-		append/dup indentation SP 2
-		verbose?: system/options/log/ebml > 0
-		debug?:   system/options/log/ebml > 1
-		while [not tail? data][
-			;? data
-			binary/read data [
-				idx: INDEXZ
-				id:  VINT
-				at-len: INDEX
-				len: VINT
-				pos: INDEX
-			]
-			;; the element which ends an element of unknown size is left for the parent
-			if all [until  find stop id] [break]
-			;; all ones in the size mean an unknown size (a live stream)
-			unknown?: len = ((1 << (7 * (pos - at-len))) - 1)
-			if all [unknown?  'm! <> all [spec: elements/:id  spec/1]] [
-				do make error! ajoin ["Unknown size of a non-master EBML element: " id]
-			]
-			data: at head data pos
-			either spec: elements/:id [
-				;? spec ? len
-				if verbose? [prin ajoin [indentation spec/2 ": "]]
-				switch/default spec/1 [
-					m! [
-						if verbose? [print either debug? [as-blue ajoin [#";" idx]][""]]
-						case [
-							unknown? [
-								;; read until an element which cannot be its child
-								stops: either spec/2 = 'Segment [top-level][level-1]
-								value: either limit [
-									decode-ebml/part/until data (limit - pos) stops
-								][	decode-ebml/until data stops ]
-								len: end-pos - pos  ;; its real size
-							]
-							len > 0 [ value: decode-ebml/part data len ]
-							true    [ value: copy [] ]
-						]
-					]
-					b! [
-						value: copy/part data len
-					]
-					i! u! [
-						value: 0
-						loop len [
-							value: value << 8 + data/1
-							data: next data
-						]
-						;; signed: extend the sign of the top byte (8 bytes wrap by themselves)
-						if all [spec/1 = 'i!  len > 0  len < 8  value >= (1 << (8 * len - 1))][
-							value: value - (1 << (8 * len))
-						]
-					]
-					s! [
-						value: to string! copy/part data len
-					]
-					n! [
-						value: copy/part data len
-					]
-					d! [
-						value: 2001-01-01/0:0 + to time! ((to integer! copy/part data len) / 1000000000)
-					]
-					f! [
-						value: switch/default len [
-							0 [0.0]
-							4 [binary/read data 'F32BE]
-							8 [to decimal! copy/part data 8]
-						][ do make error! ajoin ["Invalid EBML float size: " len] ]
-					]
-				][ do make error! ajoin ["Invalid EBML value type: " mold/flat spec/1] ]
-				id: to set-word! spec/2
-			][
-				value: copy/part data len
-				if verbose? [
-					prin ajoin [indentation as-red 'UnknownTag ": " as-yellow trim to binary! id " len: " len " data: "]
-				]
-			]
-			data: at head data (pos + len)
-			append/only append out id value 
-			if all [verbose? value not block? value] [print mold/flat/part value 60]
-			pos: index? data
-			if limit [
-				if pos == limit [ break ]
-				if pos > limit [
-					sys/log/error 'EBML [as-red "[EBML] Read over limit! " pos #">" limit]
-					break
-				]
-			]
-		]
-		end-pos: index? data  ;; where it stopped (used for elements of unknown size)
-		take/last/part indentation 2
-		new-line/skip out true 2
-		out
+		clear indentation
+		decode-elements binary data none none
 	][
 		indentation: ""
-		end-pos: 0
+
+		;; Decodes elements from the BinCode stream until its tail, the
+		;; position `end` (where the parent ends), or an element with one of
+		;; the `stop` ids, which is left unread for the parent.
+		decode-elements: function [
+			bin  [handle!]        "BinCode stream"
+			end  [integer! none!] "Position where the parent element ends"
+			stop [block! none!]   "Ids of the elements which end an element of unknown size"
+		][
+			out: make block! 8
+			append/dup indentation SP 2
+			verbose?: system/options/log/ebml > 0
+			debug?:   system/options/log/ebml > 1
+			while [
+				all [
+					0 < binary/read bin 'length?
+					any [none? end  end > binary/read bin 'index]
+				]
+			][
+				binary/read bin [
+					start:  INDEX
+					idx:    INDEXZ
+					id:     VINT
+					at-len: INDEX
+					len:    VINT
+					pos:    INDEX
+				]
+				;; the element which ends an element of unknown size is left for the parent
+				if all [stop  find stop id] [
+					binary/read bin [AT :start]
+					break
+				]
+				;; all ones in the size mean an unknown size (a live stream)
+				unknown?: len = ((1 << (7 * (pos - at-len))) - 1)
+				spec: elements/:id
+				if all [unknown?  'm! <> all [spec spec/1]] [
+					fail ajoin ["Unknown size of a non-master EBML element: " id]
+				]
+				either spec [
+					if verbose? [prin ajoin [indentation spec/2 ": "]]
+					value: switch/default spec/1 [
+						m! [
+							if verbose? [print either debug? [as-blue ajoin [#";" idx]][""]]
+							either unknown? [
+								;; read until an element which cannot be its child
+								decode-elements bin end either spec/2 = 'Segment [top-level][level-1]
+							][
+								decode-elements bin pos + len none
+							]
+						]
+						b! n! [ binary/read bin len ]
+						s!    [ to string! binary/read bin len ]
+						u!    [ binary/read/with bin 'UB 8 * len ]
+						i!    [ binary/read/with bin 'SB 8 * len ]  ;; with the sign
+						f! [
+							switch/default len [
+								0 [0.0]
+								4 [binary/read bin 'F32BE]
+								8 [binary/read bin 'F64BE]
+							][ fail ajoin ["Invalid EBML float size: " len] ]
+						]
+						d! [
+							;; nanoseconds since 2001-01-01
+							2001-01-01/0:0 + to time! (switch/default len [
+								0 [0]
+								8 [binary/read bin 'SI64BE]
+							][ fail ajoin ["Invalid EBML date size: " len] ]) / 1000000000
+						]
+					][ fail ajoin ["Invalid EBML value type: " mold/flat spec/1] ]
+					id: to set-word! spec/2
+				][
+					value: binary/read bin len
+					if verbose? [
+						prin ajoin [indentation as-red 'UnknownTag ": " as-yellow trim to binary! id " len: " len " data: "]
+					]
+				]
+				;; continue right after the element, also when its content was
+				;; read over its end
+				unless unknown? [
+					next-pos: pos + len
+					if next-pos < binary/read bin 'index [
+						sys/log/error 'EBML [as-red "[EBML] Read over limit! " binary/read bin 'index #">" next-pos]
+					]
+					binary/read bin [AT :next-pos]
+				]
+				append/only append out id value
+				if all [verbose? value not block? value] [print mold/flat/part value 60]
+			]
+			take/last/part indentation 2
+			new-line/skip out true 2
+			out
+		]
 	]
 
 	;; Elements which may follow an element of unknown size: the top-level
@@ -457,7 +452,7 @@ register-codec [
 	encode-ebml: function[id [integer! any-word!] value][
 		unless integer? id [
 			unless spec: element-ids/:id [
-				do make error! ajoin ["Unknown EBML element: " mold id]
+				fail ajoin ["Unknown EBML element: " mold id]
 			]
 			id: spec
 		]
@@ -491,7 +486,7 @@ register-codec [
 			]
 		]
 		unless bin [
-			do make error! ajoin [
+			fail ajoin [
 				"Invalid value for EBML element " any [all [spec spec/2] id] ": " mold/flat/part :value 40
 			]
 		]
