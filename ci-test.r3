@@ -372,6 +372,16 @@ document: compose/deep [
 	data: round-trip document
 	is? data/Segment/Tracks/TrackEntry/Video/PixelWidth 640
 ]
+--test-- "encode returns a binary at its head" [
+	bin: ebml/encode document
+	all [binary? bin  head? bin  is? copy/part bin 4 #{1A45DFA3}]
+]
+--test-- "each encode has its own buffer" [
+	a: ebml/encode [DocType: "webm"]
+	b: ebml/encode [DocType: "webm"]
+	append a #{00}
+	all [not same? a b  is? b #{4282847765626D}]
+]
 --test-- "elements may be given by their integer ids" [
 	is? ebml/encode reduce [0#0282 "webm"] ebml/encode [DocType: "webm"]
 ]

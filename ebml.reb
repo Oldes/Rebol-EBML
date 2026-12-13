@@ -41,9 +41,9 @@ register-codec [
 		decode-ebml data
 	]
 	encode: function[data [block!]][
-		out: make binary! 1000
+		out: binary 1000  ;; one BinCode stream for the whole document
 		foreach [id value] data [encode-ebml out :id :value]
-		out
+		out/buffer
 	]
 	av1-to-webm: function [
 		"Wraps an AV1 low overhead bitstream (OBUs) into a WebM file"
@@ -89,6 +89,7 @@ register-codec [
 		clusters: copy []  ;; [time [Timestamp: time SimpleBlock: ...] ...]
 		cluster-time: none
 		n: 0
+		header: binary 4  ;; reused for the headers of the blocks
 		foreach [key? tu] frames [
 			time: to integer! round n * frame-ms
 			if any [key?  none? cluster-time  time - cluster-time > 30000][
@@ -97,13 +98,14 @@ register-codec [
 			]
 			rel:   time - cluster-time
 			flags: either key? [128][0]
-			block: make binary! 4 + length? tu
-			binary/write block [
+			binary/init header none
+			binary/write header [
 				VINT 1      ;; the track number
 				SI16 :rel   ;; the time in the cluster
 				UI8  :flags
-				:tu
 			]
+			block: make binary! 4 + length? tu
+			append append block header/buffer tu
 			append append cluster quote SimpleBlock: block
 			n: n + 1
 		]
@@ -272,10 +274,12 @@ register-codec [
 	;; A seek head pointing to the Info, Tracks and Cues. The positions are
 	;; written on 4 bytes, so its size does not depend on them.
 	av1-seek-head: function [info [integer!] tracks [integer!] cues [integer!]][
+		out: binary 4  ;; reused for the positions
 		encode reduce [quote SeekHead: collect [
 			foreach [id pos] reduce [#{1549A966} info  #{1654AE6B} tracks  #{1C53BB6B} cues][
-				position: make binary! 4
-				binary/write position [UI32 :pos]
+				binary/init out none
+				binary/write out [UI32 :pos]
+				position: copy out/buffer
 				keep reduce [quote Seek: reduce [quote SeekID: id  quote SeekPosition: position]]
 			]
 		]]
@@ -683,8 +687,8 @@ register-codec [
 		0#0254C367 ;; Tags
 	]
 
-	;; Appends the element to `out`.
-	encode-ebml: function[out [binary!] id [integer! any-word!] value][
+	;; Writes the element into the BinCode stream `out`.
+	encode-ebml: function[out [handle!] id [integer! any-word!] value][
 		unless integer? id [
 			unless spec: element-ids/:id [
 				fail ajoin ["Unknown EBML element: " mold id]
@@ -699,12 +703,16 @@ register-codec [
 			;; written, so they go after a space reserved for the header (the
 			;; longest one: 4 bytes of the id and 8 of the size), and the unused
 			;; part of it is removed then. The whole document is one buffer.
-			start: tail out
-			append/dup out 0 12
+			start: out/index-write
+			binary/write out #{000000000000000000000000}
 			foreach [child-id child] value [encode-ebml out :child-id :child]
-			len: (length? out) - (index? start) - 11
-			ctx: binary/write start [VINT :id VINT :len]
-			remove/part at out ctx/index-write (index? start) + 12 - ctx/index-write  ;; index-write is absolute
+			end: out/index-write
+			len: end - start - 12
+			out/index-write: start
+			binary/write out [VINT :id VINT :len]
+			gap: start + 12 - out/index-write
+			remove/part at head out/buffer out/index-write gap
+			out/index-write: end - gap
 			exit
 		]
 		bin: either binary? :value [value][
@@ -738,7 +746,7 @@ register-codec [
 			]
 		]
 		len: length? bin
-		binary/write tail out [VINT :id VINT :len :bin]
+		binary/write out [VINT :id VINT :len :bin]
 	]
 
 	;; The shortest two's complement form of a signed integer.
