@@ -1,38 +1,290 @@
 Rebol [
-	title: "Rebol/EBML extension CI test"
+	Title:   "Rebol/EBML codec CI test"
+	Needs:   3.17.1
+	Purpose: {
+		Exercises the EBML codec - decoding and encoding of every value type,
+		nesting, unknown elements, and the round trip of a real WebM file.
+
+		Usage:
+			r3 ci-test.r3
+
+		Exits with 1 if any assertion failed, so it can gate CI.
+	}
 ]
 
 print ["Running test on Rebol build:" mold to-block system/build]
 system/options/quiet: false
 system/options/log/rebol: 4
 
-;; make sure that we load a fresh extension
-try [system/modules/ebml: none]
-try [system/codecs/ebml:  none]
-;; use current directory as a modules location
-system/options/modules: what-dir
+;; The module is found in the current directory, or in an explicit one.
+system/options/modules: dirize to-rebol-file any [
+	get-env 'REBOL_MODULES_DIR
+	what-dir
+]
 
-;; import the extension
 import 'ebml
+ebml: system/codecs/ebml
 
-system/options/log/ebml: 4
+;;=============================================================================
+;; Minimal self-contained harness
+;;=============================================================================
 
-;- Decode test file                                
-data: load %assets/sample_640x360.webm
-print-horizontal-line
-;; Print some decoded content
-?? data/Segment/Info
+test-count: 0
+fail-count: 0
+skip-count: 0
+failed: copy []
 
-print-horizontal-line
-;- Encode data back to binary                      
-save %assets/test.webm data
+group: func ["Starts a named group of tests" name [string!]][
+	print ajoin [lf as-yellow "== " as-yellow name]
+]
 
-;; Compare the encoded file with the original      
-check1: checksum %assets/sample_640x360.webm 'sha1
-check2: checksum %assets/test.webm 'sha1
+;; NOTE: plain `func` with explicit locals - `function` would collect the
+;; counter set-words as locals and the totals would never move.
+;;
+;; A test block must EVALUATE to true; anything else counts as a failure and
+;; is printed as the detail, so a check can hand back a string saying what
+;; went wrong. Never use `return` inside one - it would return from
+;; `--test--` itself and the result would never be counted.
+--test--: func [
+	"Passes when the code block evaluates to true"
+	name [string!]
+	code [block!]
+	/local result
+][
+	test-count: test-count + 1
+	result: try code
+	case [
+		error? :result [
+			fail-count: fail-count + 1
+			append failed name
+			print [as-red "[FAIL]" name]
+			print [as-red "      " mold/flat :result]
+		]
+		:result = true [
+			print [as-green "[ ok ]" name]
+		]
+		true [
+			fail-count: fail-count + 1
+			append failed name
+			print [as-red "[FAIL]" name "=>" mold/flat/part :result 80]
+		]
+	]
+	:result
+]
 
-delete %assets/test.webm
+--skip--: func ["Counts a test which cannot run here" name [string!]][
+	skip-count: skip-count + 1
+	print [as-purple "[skip]" name]
+]
 
-either check1 == check2 [
-    print as-green "Encoded file is identical!"
-][  print as-red "Test output is not same!" quit/return -1]
+--rejects--: func [
+	"Checks that the code is refused with an error"
+	label [string!]
+	code  [block!]
+][
+	--test-- ajoin [label " is refused"] compose/only [error? try (code)]
+]
+
+;; Compares a result with what it should be and hands back the actual value
+;; when they differ, so the failure line shows it.
+is?: func ["Compares a value with the expected one" value expected][
+	any [:value == :expected  ajoin ["got " mold/flat :value]]
+]
+
+summary: does [
+	print ajoin [lf as-yellow "-----------------------------------------------------------------------------"]
+	print [
+		"tests:" test-count
+		as-green ajoin ["passed: " test-count - fail-count - skip-count]
+		either fail-count > 0 [as-red ajoin ["failed: " fail-count]][ajoin ["failed: " fail-count]]
+		as-purple ajoin ["skipped: " skip-count]
+	]
+	if fail-count > 0 [
+		print as-red ajoin ["^/Failed tests:^/  " mold/flat failed]
+	]
+	print ""
+	quit/return either fail-count > 0 [1][0]
+]
+
+;; Encodes a block and decodes the result again.
+round-trip: func [data [block!]][ebml/decode ebml/encode data]
+
+;;=============================================================================
+group "Codec surface"
+;;=============================================================================
+
+--test-- "the codec is registered"          [object? ebml]
+--test-- "the codec handles .webm and .mkv" [all [did find ebml/suffixes %.webm  did find ebml/suffixes %.mkv]]
+--test-- "decode is a function"             [function? :ebml/decode]
+--test-- "encode is a function"             [function? :ebml/encode]
+--test-- "element names map to their ids"   [is? ebml/element-ids/Segment 0#08538067]
+
+;;=============================================================================
+group "Header"
+;;=============================================================================
+
+header: [
+	EBMLheader: [
+		EBMLVersion: 1
+		EBMLReadVersion: 1
+		EBMLMaxIDLength: 4
+		EBMLMaxSizeLength: 8
+		DocType: "webm"
+		DocTypeVersion: 4
+		DocTypeReadVersion: 2
+	]
+]
+header-bin: #{1A45DFA39F4286810142F7810142F2810442F381084282847765626D4287810442858102}
+
+--test-- "the header is encoded"  [is? ebml/encode header header-bin]
+--test-- "the header is decoded"  [is? ebml/decode header-bin header]
+--test-- "an empty master element is decoded as an empty block" [
+	is? ebml/decode #{1A45DFA380} [EBMLheader: []]
+]
+
+;;=============================================================================
+group "Unsigned integers"
+;;=============================================================================
+
+foreach [value bytes] [
+	0          #{00}
+	1          #{01}
+	127        #{7F}
+	255        #{FF}
+	256        #{0100}
+	65535      #{FFFF}
+	4294967296 #{0100000000}
+][
+	--test-- ajoin ["TrackNumber " value " is encoded"] compose/deep [
+		is? ebml/encode [TrackNumber: (value)] (append append copy #{D7} 128 + length? bytes bytes)
+	]
+	--test-- ajoin ["TrackNumber " value " round trips"] compose/deep [
+		is? round-trip [TrackNumber: (value)] [TrackNumber: (value)]
+	]
+]
+--test-- "a zero-length unsigned integer is 0" [is? ebml/decode #{D780} [TrackNumber: 0]]
+--test-- "a non-minimal unsigned integer is read" [is? ebml/decode #{D78400000005} [TrackNumber: 5]]
+
+;;=============================================================================
+group "Strings, binaries and dates"
+;;=============================================================================
+
+--test-- "a string round trips"        [is? round-trip [DocType: "matroska"] [DocType: "matroska"]]
+--test-- "a UTF-8 string round trips"  [is? round-trip [Title: "Žluťoučký kůň"] [Title: "Žluťoučký kůň"]]
+--test-- "a binary round trips"        [is? round-trip [SimpleBlock: #{8100000102}] [SimpleBlock: #{8100000102}]]
+--test-- "an empty binary round trips" [is? round-trip [SimpleBlock: #{}] [SimpleBlock: #{}]]
+--test-- "a date round trips"          [is? round-trip [DateUTC: 13-Dec-2026/12:00] [DateUTC: 13-Dec-2026/12:00]]
+--test-- "the date epoch is 2001-01-01" [is? ebml/decode #{44618800000000000000} [DateUTC: 1-Jan-2001/0:00]]
+--test-- "a 8-byte float is decoded"   [is? ebml/decode #{4489883FF0000000000000} [Duration: 1.0]]
+--test-- "a decimal round trips"       [is? round-trip [Duration: 2000.5] [Duration: 2000.5]]
+
+;;=============================================================================
+group "Element sizes"
+;;=============================================================================
+
+;; 127 in one byte would be #{FF} - the reserved "unknown size" - so it
+;; takes two bytes.
+foreach [size size-bytes] [
+	126   #{FE}
+	127   #{407F}
+	16382 #{7FFE}
+	16383 #{203FFF}
+][
+	data: append/dup make binary! size 0 size
+	--test-- ajoin ["the size " size " is written as " mold size-bytes] compose/deep [
+		is? copy/part skip ebml/encode [SimpleBlock: (data)] 1 (length? size-bytes) (size-bytes)
+	]
+	--test-- ajoin ["an element of " size " bytes round trips"] compose/deep [
+		is? round-trip [SimpleBlock: (data)] [SimpleBlock: (data)]
+	]
+]
+
+;;=============================================================================
+group "Nesting"
+;;=============================================================================
+
+document: compose/deep [
+	EBMLheader: [DocType: "webm"]
+	Segment: [
+		Info: [
+			TimestampScale: 1000000
+			MuxingApp: "Rebol"
+			WritingApp: "Rebol"
+			Duration: 1000.0
+		]
+		Tracks: [
+			TrackEntry: [
+				TrackNumber: 1
+				TrackUID: 1
+				TrackType: 1
+				CodecID: "V_AV1"
+				Video: [PixelWidth: 640 PixelHeight: 480]
+			]
+		]
+		Cluster: [
+			Timestamp: 0
+			SimpleBlock: #{810000800102}
+			SimpleBlock: #{810021000304}
+		]
+		Cluster: [
+			Timestamp: 1000
+			SimpleBlock: #{810000800506}
+		]
+	]
+]
+--test-- "a nested document round trips" [is? round-trip document document]
+--test-- "elements keep their order and repeats" [
+	segment: select round-trip document 'Segment
+	is? collect [foreach [name value] segment [keep name]] [Info: Tracks: Cluster: Cluster:]
+]
+--test-- "a path reaches a nested value" [
+	data: round-trip document
+	is? data/Segment/Tracks/TrackEntry/Video/PixelWidth 640
+]
+--test-- "elements may be given by their integer ids" [
+	is? ebml/encode reduce [0#0282 "webm"] ebml/encode [DocType: "webm"]
+]
+
+;;=============================================================================
+group "Unknown elements"
+;;=============================================================================
+
+;; An element missing from the table is kept as its id and raw data, and
+;; written back unchanged.
+unknown: #{5A1282ABCD}
+--test-- "an unknown element is decoded as its id and data" [
+	is? ebml/decode unknown reduce [0#1A12 #{ABCD}]
+]
+--test-- "an unknown element is written back unchanged" [
+	is? ebml/encode ebml/decode unknown unknown
+]
+
+;;=============================================================================
+group "The image codec interface"
+;;=============================================================================
+
+tmp-file: %ci-test-tmp.webm
+--test-- "save writes an EBML file" [
+	save tmp-file document
+	is? copy/part read tmp-file 4 #{1A45DFA3}
+]
+--test-- "load reads it back" [is? load tmp-file document]
+attempt [delete tmp-file]
+
+;;=============================================================================
+group "Real file"
+;;=============================================================================
+
+sample: %assets/sample_640x360.webm
+either exists? sample [
+	--test-- "the sample decodes" [block? data: load sample]
+	--test-- "the sample has a WebM header" [is? data/EBMLheader/DocType "webm"]
+	--test-- "the sample has segment info" [block? data/Segment/Info]
+	--test-- "the sample is encoded back byte for byte" [
+		(checksum read sample 'sha1) == checksum ebml/encode data 'sha1
+	]
+][
+	--skip-- "the sample (no assets/sample_640x360.webm)"
+]
+
+summary
