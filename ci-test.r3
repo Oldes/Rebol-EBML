@@ -204,7 +204,15 @@ foreach [value bytes] [
 	--test-- ajoin ["ReferenceBlock " value " is encoded"] compose/deep [
 		is? ebml/encode [ReferenceBlock: (value)] (append append copy #{FB} 128 + length? bytes bytes)
 	]
+	--test-- ajoin ["ReferenceBlock " value " round trips"] compose/deep [
+		is? round-trip [ReferenceBlock: (value)] [ReferenceBlock: (value)]
+	]
 ]
+--test-- "a negative 3-byte value is decoded" [is? ebml/decode #{FB83FF0000} [ReferenceBlock: -65536]]
+--test-- "a negative 8-byte value is decoded" [is? ebml/decode #{FB88FFFFFFFFFFFFFFFF} [ReferenceBlock: -1]]
+--test-- "a zero-length signed integer is 0"  [is? ebml/decode #{FB80} [ReferenceBlock: 0]]
+--test-- "DiscardPadding is signed too"       [is? round-trip [DiscardPadding: -1000] [DiscardPadding: -1000]]
+--test-- "TrackOffset is signed too"          [is? round-trip [TrackOffset: -1000] [TrackOffset: -1000]]
 
 ;;=============================================================================
 group "Encoding by the element's type"

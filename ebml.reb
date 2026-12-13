@@ -364,6 +364,10 @@ register-codec [
 							value: value << 8 + data/1
 							data: next data
 						]
+						;; signed: extend the sign of the top byte (8 bytes wrap by themselves)
+						if all [spec/1 = 'i!  len > 0  len < 8  value >= (1 << (8 * len - 1))][
+							value: value - (1 << (8 * len))
+						]
 					]
 					s! [
 						value: to string! copy/part data len
