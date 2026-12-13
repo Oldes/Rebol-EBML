@@ -405,21 +405,65 @@ register-codec [
 	]
 
 	encode-ebml: function[id [integer! any-word!] value][
-		unless integer? id [id: element-ids/:id]
-		bin: switch type?/word value [
-			integer! [ either zero? value [#{00}][trim/head to binary! value] ]
-			binary!  [ value ]
-			string!  [ to binary! value ]
-			block!   [ encode value ]
-			date!    [ to binary! (((to integer! value) - 978307200) * 1000000000)]
-			decimal! [ to binary! value ]
+		unless integer? id [
+			unless spec: element-ids/:id [
+				do make error! ajoin ["Unknown EBML element: " mold id]
+			]
+			id: spec
 		]
-		either bin [
-			len: length? bin
-			out: binary len + 20
-			binary/write out [VINT :id VINT :len BYTES :bin]
-		][	? value do make error! "Unsupported EBML value!" ]
+		;; The value is converted to the type the element is defined with;
+		;; a binary is always written as it is.
+		type: all [spec: elements/:id  spec/1]
+		bin: either binary? :value [value][
+			switch/default type [
+				u! [all [
+					integer? :value
+					case [
+						zero? value [#{00}]
+						value < 0   [to binary! value] ;; a 64-bit UID above 2^63, decoded as negative
+						true        [trim/head to binary! value]
+					]
+				]]
+				i! [all [integer? :value  signed-bytes value]]
+				f! [all [number? :value  to binary! to decimal! value]]
+				s! [all [string? :value  to binary! value]]
+				d! [all [date? :value  to binary! (((to integer! value) - 978307200) * 1000000000)]]
+				m! [all [block? :value  encode value]]
+			][
+				;; binary types and elements missing from the table: by the value
+				switch type?/word :value [
+					integer! [ either zero? value [#{00}][trim/head to binary! value] ]
+					string!  [ to binary! value ]
+					block!   [ encode value ]
+					date!    [ to binary! (((to integer! value) - 978307200) * 1000000000)]
+					decimal! [ to binary! value ]
+				]
+			]
+		]
+		unless bin [
+			do make error! ajoin [
+				"Invalid value for EBML element " any [all [spec spec/2] id] ": " mold/flat/part :value 40
+			]
+		]
+		len: length? bin
+		out: binary len + 20
+		binary/write out [VINT :id VINT :len BYTES :bin]
 		out/buffer
+	]
+
+	;; The shortest two's complement form of a signed integer.
+	signed-bytes: function [value [integer!]][
+		bin: to binary! value
+		while [
+			all [
+				1 < length? bin
+				any [
+					all [bin/1 = 0    bin/2 < 128]
+					all [bin/1 = 255  bin/2 >= 128]
+				]
+			]
+		][remove bin]
+		bin
 	]
 ]
 

@@ -183,6 +183,64 @@ foreach [value bytes] [
 --test-- "a non-minimal unsigned integer is read" [is? ebml/decode #{D78400000005} [TrackNumber: 5]]
 
 ;;=============================================================================
+group "Signed integers"
+;;=============================================================================
+
+;; The shortest two's complement form - a positive value with the top bit
+;; set needs a leading zero byte, or it reads back as negative.
+foreach [value bytes] [
+	0      #{00}
+	1      #{01}
+	127    #{7F}
+	128    #{0080}
+	200    #{00C8}
+	-1     #{FF}
+	-2     #{FE}
+	-128   #{80}
+	-129   #{FF7F}
+	32767  #{7FFF}
+	-32768 #{8000}
+][
+	--test-- ajoin ["ReferenceBlock " value " is encoded"] compose/deep [
+		is? ebml/encode [ReferenceBlock: (value)] (append append copy #{FB} 128 + length? bytes bytes)
+	]
+]
+
+;;=============================================================================
+group "Encoding by the element's type"
+;;=============================================================================
+
+;; The value is converted to the type the element is defined with.
+--test-- "an integer given for a float element is written as a float" [
+	is? ebml/encode [Duration: 2000] #{448988409F400000000000}
+]
+--test-- "a binary is written as it is, whatever the type" [
+	is? ebml/encode [Duration: #{3F800000}] #{4489843F800000}
+]
+;; Random 64-bit UIDs above 2^63 are decoded as negative integers; they
+;; must be written back as the same 8 bytes.
+--test-- "a negative unsigned integer is written as 64 bits" [
+	is? ebml/encode [TrackUID: -81985529216486896] #{73C588FEDCBA9876543210}
+]
+
+--rejects-- "a string for an unsigned element" [ebml/encode [TrackNumber: "1"]]
+--rejects-- "a decimal for an unsigned element" [ebml/encode [TrackNumber: 1.5]]
+--rejects-- "a decimal for a signed element"    [ebml/encode [ReferenceBlock: 1.5]]
+--rejects-- "a string for a float element"      [ebml/encode [Duration: "1.0"]]
+--rejects-- "an integer for a string element"   [ebml/encode [DocType: 1]]
+--rejects-- "an integer for a master element"   [ebml/encode [Segment: 1]]
+--rejects-- "an integer for a date element"     [ebml/encode [DateUTC: 1]]
+--rejects-- "an unknown element name"           [ebml/encode [Nonsense: 1]]
+--test-- "a refusal names the element" [
+	e: try [ebml/encode [TrackNumber: "1"]]
+	all [error? e  did find form e/arg1 "TrackNumber"]
+]
+--test-- "an unknown name is reported as such" [
+	e: try [ebml/encode [Nonsense: 1]]
+	all [error? e  did find form e/arg1 "Nonsense"]
+]
+
+;;=============================================================================
 group "Strings, binaries and dates"
 ;;=============================================================================
 
