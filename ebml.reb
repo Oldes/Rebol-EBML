@@ -331,7 +331,11 @@ register-codec [
 	element-ids: make map! length? elements
 	foreach [id spec] elements [put element-ids spec/2 id]
 
-	decode-ebml: function/with [data [binary!] /part limit][
+	decode-ebml: function/with [
+		data [binary!]
+		/part limit [integer!]  "Number of bytes to decode"
+		/until stop [block!]    "Ids of the elements which end an element of unknown size"
+	][
 		if part [limit: limit + index? data]
 		;? limit
 		out: make block! 8
@@ -343,8 +347,16 @@ register-codec [
 			binary/read data [
 				idx: INDEXZ
 				id:  VINT
+				at-len: INDEX
 				len: VINT
 				pos: INDEX
+			]
+			;; the element which ends an element of unknown size is left for the parent
+			if all [until  find stop id] [break]
+			;; all ones in the size mean an unknown size (a live stream)
+			unknown?: len = ((1 << (7 * (pos - at-len))) - 1)
+			if all [unknown?  'm! <> all [spec: elements/:id  spec/1]] [
+				do make error! ajoin ["Unknown size of a non-master EBML element: " id]
 			]
 			data: at head data pos
 			either spec: elements/:id [
@@ -353,10 +365,17 @@ register-codec [
 				switch/default spec/1 [
 					m! [
 						if verbose? [print either debug? [as-blue ajoin [#";" idx]][""]]
-						either len > 0 [
-							value: decode-ebml/part data len
-						][
-							value: copy []
+						case [
+							unknown? [
+								;; read until an element which cannot be its child
+								stops: either spec/2 = 'Segment [top-level][level-1]
+								value: either limit [
+									decode-ebml/part/until data (limit - pos) stops
+								][	decode-ebml/until data stops ]
+								len: end-pos - pos  ;; its real size
+							]
+							len > 0 [ value: decode-ebml/part data len ]
+							true    [ value: copy [] ]
 						]
 					]
 					b! [
@@ -409,11 +428,30 @@ register-codec [
 				]
 			]
 		]
+		end-pos: index? data  ;; where it stopped (used for elements of unknown size)
 		take/last/part indentation 2
 		new-line/skip out true 2
 		out
 	][
 		indentation: ""
+		end-pos: 0
+	]
+
+	;; Elements which may follow an element of unknown size: the top-level
+	;; ones (a new stream), and inside a Segment its own children.
+	top-level: [
+		0#0A45DFA3 ;; EBMLheader
+		0#08538067 ;; Segment
+	]
+	level-1: append copy top-level [
+		0#014D9B74 ;; SeekHead
+		0#0549A966 ;; Info
+		0#0654AE6B ;; Tracks
+		0#0F43B675 ;; Cluster
+		0#0C53BB6B ;; Cues
+		0#0941A469 ;; Attachments
+		0#0043A770 ;; Chapters
+		0#0254C367 ;; Tags
 	]
 
 	encode-ebml: function[id [integer! any-word!] value][

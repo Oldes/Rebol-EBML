@@ -337,6 +337,49 @@ document: compose/deep [
 ]
 
 ;;=============================================================================
+group "Elements of unknown size"
+;;=============================================================================
+
+;; Live writers (browsers' MediaRecorder, OBS...) do not know the sizes in
+;; advance; they write all ones instead. Such an element ends where an
+;; element comes which cannot be its child, or with its parent.
+unknown-size: #{01FFFFFFFFFFFFFF}
+cluster:  func [ts [binary!]][rejoin [#{1F43B675} unknown-size #{E781} ts]]
+info:     #{1549A966872AD7B1830F4240}  ;; Info [TimestampScale 1000000]
+segment:  rejoin [#{18538067} unknown-size info cluster #{00} cluster #{01}]
+
+--test-- "clusters of unknown size are siblings" [
+	is? ebml/decode join cluster #{00} cluster #{01} [Cluster: [Timestamp: 0] Cluster: [Timestamp: 1]]
+]
+--test-- "a segment of unknown size holds everything after it" [
+	is? ebml/decode segment [
+		Segment: [
+			Info: [TimestampScale: 1000000]
+			Cluster: [Timestamp: 0]
+			Cluster: [Timestamp: 1]
+		]
+	]
+]
+--test-- "a cluster of unknown size ends before Cues" [
+	is? ebml/decode rejoin [cluster #{00} #{1C53BB6B80}] [Cluster: [Timestamp: 0] Cues: []]
+]
+--test-- "a cluster of unknown size ends with its parent" [
+	;; a segment of 15 bytes: the cluster's header and its timestamp
+	is? ebml/decode rejoin [#{185380678F} cluster #{00} #{1A45DFA380}] [
+		Segment: [Cluster: [Timestamp: 0]]
+		EBMLheader: []
+	]
+]
+--test-- "a one-byte unknown size (#{FF}) is recognized" [
+	is? ebml/decode #{1F43B675FFE78100} [Cluster: [Timestamp: 0]]
+]
+--rejects-- "an unknown size of a non-master element" [ebml/decode #{E7FF00}]
+--test-- "a decoded stream is encoded with known sizes" [
+	data: ebml/decode segment
+	is? ebml/decode ebml/encode data data
+]
+
+;;=============================================================================
 group "Unknown elements"
 ;;=============================================================================
 
