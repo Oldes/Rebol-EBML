@@ -110,12 +110,14 @@ register-codec [
 			n: n + 1
 		]
 
-		;; The positions are relative to the start of the Segment's data. The
-		;; seek head comes first, and its size does not depend on them.
-		seek-size: length? av1-seek-head 0 0 0
+		;; The positions are relative to the start of the Segment's data, where
+		;; the seek head is. It gets a fixed space, big enough for any
+		;; positions, and the part it does not use is filled with a Void.
+		max-pos:   1 << 62  ;; a position which takes 8 bytes
+		seek-size: 2 + length? av1-seek-head max-pos max-pos max-pos  ;; and the smallest Void
 		pos: seek-size + (length? info) + length? tracks
 		body: make binary! length? data
-		cues: copy []
+		cues: make block! length? clusters
 		foreach [time cluster] clusters [
 			append cues compose/deep [
 				CuePoint: [
@@ -125,6 +127,10 @@ register-codec [
 			]
 			append body bin: encode reduce [quote Cluster: cluster]
 			pos: pos + length? bin
+		]
+		seek-head: av1-seek-head seek-size  seek-size + length? info  pos
+		append seek-head encode reduce [
+			quote Void: append/dup make binary! 16 0 seek-size - 2 - length? seek-head
 		]
 
 		encode compose [
@@ -138,7 +144,7 @@ register-codec [
 				DocTypeReadVersion: 2
 			]
 			Segment: (rejoin [
-				av1-seek-head seek-size  seek-size + length? info  pos
+				seek-head
 				info
 				tracks
 				body
@@ -271,18 +277,15 @@ register-codec [
 		reduce [config width height]
 	]
 
-	;; A seek head pointing to the Info, Tracks and Cues. The positions are
-	;; written on 4 bytes, so its size does not depend on them.
+	;; A seek head pointing to the Info, Tracks and Cues.
 	av1-seek-head: function [info [integer!] tracks [integer!] cues [integer!]][
-		out: binary 4  ;; reused for the positions
-		encode reduce [quote SeekHead: collect [
-			foreach [id pos] reduce [#{1549A966} info  #{1654AE6B} tracks  #{1C53BB6B} cues][
-				binary/init out none
-				binary/write out [UI32 :pos]
-				position: copy out/buffer
-				keep reduce [quote Seek: reduce [quote SeekID: id  quote SeekPosition: position]]
+		encode compose/deep [
+			SeekHead: [
+				Seek: [SeekID: #{1549A966}  SeekPosition: (info)]
+				Seek: [SeekID: #{1654AE6B}  SeekPosition: (tracks)]
+				Seek: [SeekID: #{1C53BB6B}  SeekPosition: (cues)]
 			]
-		]]
+		]
 	]
 
 	elements: make map! [

@@ -540,6 +540,16 @@ blocks: collect [foreach cluster children data/Segment 'Cluster [keep children c
 		keep is? collect [foreach s children data/Segment/SeekHead 'Seek [keep s/SeekID]] [#{1549A966} #{1654AE6B} #{1C53BB6B}]
 	]
 ]
+--test-- "the seek head has a fixed space, filled up with a Void" [
+	all [
+		is? first next find data/Segment quote SeekHead: quote Void:
+		is? data/Segment/SeekHead/Seek/SeekPosition 70  ;; Info: 68 bytes of the seek head with 8-byte positions + 2
+	]
+]
+--test-- "the seek positions are written in as few bytes as they need" [
+	;; SeekPosition (#{53AC}) with a size of 1 byte, three times
+	is? length? parse webm [collect any [thru #{53AC81} keep (true)]] 3
+]
 --rejects-- "AV1 data not starting with a temporal delimiter" [ebml/av1-to-webm rejoin [seq-8 key]]
 --rejects-- "AV1 data without a sequence header" [ebml/av1-to-webm rejoin [td key]]
 --rejects-- "a truncated OBU"                    [ebml/av1-to-webm rejoin [td seq-8 #{3205}]]
@@ -558,6 +568,15 @@ either exists? sample-av1 [
 			is? collect [foreach c clusters [keep c/Timestamp]] [0 1000]
 			is? collect [repeat i 48 [if 128 = blocks/:i/4 [keep i]]] [1 25]
 		]
+	]
+	--test-- "its seek head points to Info, Tracks and Cues" [
+		start: segment-start video
+		positions: copy []
+		foreach seek children data/Segment/SeekHead 'Seek [
+			append positions seek/SeekPosition
+			unless seek/SeekID == copy/part at video start + seek/SeekPosition 4 [positions: none break]
+		]
+		all [block? positions  (last positions) > 255]  ;; the Cues need two bytes
 	]
 	--test-- "its last frame is at 1958 ms" [
 		is? binary/read at last blocks 2 'SI16 958
