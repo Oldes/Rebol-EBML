@@ -1,6 +1,6 @@
 Rebol [
 	Title:   "Rebol/EBML codec CI test"
-	Needs:   3.17.1
+	Needs:   3.22.23
 	Purpose: {
 		Exercises the EBML codec - decoding and encoding of every value type,
 		nesting, unknown elements, and the round trip of a real WebM file.
@@ -16,13 +16,7 @@ print ["Running test on Rebol build:" mold to-block system/build]
 system/options/quiet: false
 system/options/log/rebol: 4
 
-;; The module is found in the current directory, or in an explicit one.
-system/options/modules: dirize to-rebol-file any [
-	get-env 'REBOL_MODULES_DIR
-	what-dir
-]
-
-import 'ebml
+import %ebml.reb ;; Using path to file.
 ebml: system/codecs/ebml
 
 ;;=============================================================================
