@@ -6,7 +6,8 @@
 
 # Rebol/EBML
 
-EBML (Extensible Binary Meta Language) codec for [Rebol3](https://github.com/Oldes/Rebol3) (version 3.17.1 and higher)
+EBML (Extensible Binary Meta Language) codec for [Rebol3](https://github.com/Oldes/Rebol3) (version 3.22.23 and higher).
+EBML is the format of Matroska (`.mkv`, `.mka`) and WebM (`.webm`) files.
 
 ## Usage
 ```rebol
@@ -37,4 +38,66 @@ probe decode 'ebml data
 ;        DateUTC: 10-Jul-2024/11:29:13
 ;    ]
 ;]
+```
+
+## Data
+Decoded data is a block of element names (set-words) and their values. Master
+elements are nested blocks, and an element may repeat:
+```rebol
+data: load %video.webm
+data/EBMLheader/DocType                 ;== "webm"
+data/Segment/Tracks/TrackEntry/CodecID  ;== "V_AV1"
+```
+Values are decoded, and encoded, by the type of the element:
+
+| Type                      | Rebol value |
+|---------------------------|-------------|
+| unsigned / signed integer | `integer!`  |
+| float (4 or 8 bytes)      | `decimal!`  |
+| string, UTF-8 string      | `string!`   |
+| date                      | `date!`     |
+| master                    | `block!`    |
+| binary                    | `binary!`   |
+
+A `binary!` value is always written as it is, whatever the element's type.
+Elements unknown to the codec are decoded as binaries; they can be encoded by
+their integer id. The ids are in `system/codecs/ebml/element-ids`.
+
+Elements of unknown size, as written by live recorders (browsers'
+MediaRecorder, OBS...), are decoded too. Encoding always writes the sizes.
+
+## Identifying data
+```rebol
+system/codecs/ebml/identify read %video.webm  ;== true
+```
+
+## AV1 video in WebM
+`av1-to-webm` wraps an AV1 stream (OBUs, each frame starting with a temporal
+delimiter, as made by [Rebol/AOMedia](https://github.com/Oldes/Rebol-AOMedia)
+or libaom) into a WebM file, with cues, so it can be seeked:
+```rebol
+aom:  import aomedia
+ebml: system/codecs/ebml
+
+enc: aom/make-encoder/with 320x240 [cpu-used: 8]
+foreach frame frames [aom/encode-frame enc frame]    ;; frames: a block of images
+obus: aom/encode-frame enc none                      ;; finishes the stream
+
+write %video.webm ebml/av1-to-webm/fps obus 24       ;; 24 frames per second
+```
+For a variable frame rate, the time of each frame is given instead, in
+milliseconds or as `time!` values:
+```rebol
+write %video.webm ebml/av1-to-webm/times obus [0 40 120 1000 1040]
+```
+
+## Debugging
+The structure is printed while decoding with:
+```rebol
+system/options/log/ebml: 1  ;; 2 also shows the elements' positions
+```
+
+## Tests
+```
+r3 ci-test.r3
 ```
