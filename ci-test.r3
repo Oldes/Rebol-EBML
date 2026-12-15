@@ -544,6 +544,44 @@ blocks: collect [foreach cluster children data/Segment 'Cluster [keep children c
 	;; SeekPosition (#{53AC}) with a size of 1 byte, three times
 	is? length? parse webm [collect any [thru #{53AC81} keep (true)]] 3
 ]
+
+;; A variable frame rate: the time of each frame is given.
+cluster-times: func [data [block!] /local out][
+	out: copy []
+	foreach c children data/Segment 'Cluster [append out c/Timestamp]
+	out
+]
+--test-- "the frame times can be given" [
+	vfr: ebml/decode ebml/av1-to-webm/times av1 [0 100 250]
+	blocks: children first children vfr/Segment 'Cluster 'SimpleBlock
+	all [
+		is? cluster-times vfr [0 250]
+		is? binary/read at blocks/2 2 'SI16 100
+		is? vfr/Segment/Info/Duration 400.0  ;; the last frame lasts as the one before it
+		none? select vfr/Segment/Tracks/TrackEntry 'DefaultDuration
+	]
+]
+--test-- "the frame times may be time! values" [
+	is?
+		ebml/av1-to-webm/times av1 [0:0:0 0:0:0.1 0:0:0.25]
+		ebml/av1-to-webm/times av1 [0 100 250]
+]
+--test-- "the frame times are rounded to milliseconds" [
+	is?
+		ebml/av1-to-webm/times av1 [0 99.6 250.2]
+		ebml/av1-to-webm/times av1 [0 100 250]
+]
+--test-- "a long still gap starts a cluster without a cue" [
+	;; the second cluster starts with an inter frame - no seeking there
+	vfr: ebml/decode ebml/av1-to-webm/times rejoin [td seq-8 key  td inter  td inter] [0 40000 40040]
+	all [
+		is? cluster-times vfr [0 40000]
+		is? length? children vfr/Segment/Cues 'CuePoint 1
+	]
+]
+--rejects-- "fewer frame times than frames"   [ebml/av1-to-webm/times av1 [0 100]]
+--rejects-- "decreasing frame times"          [ebml/av1-to-webm/times av1 [0 100 50]]
+--rejects-- "an invalid frame time"           [ebml/av1-to-webm/times av1 [0 100 "x"]]
 --rejects-- "AV1 data not starting with a temporal delimiter" [ebml/av1-to-webm rejoin [seq-8 key]]
 --rejects-- "AV1 data without a sequence header" [ebml/av1-to-webm rejoin [td key]]
 --rejects-- "a truncated OBU"                    [ebml/av1-to-webm rejoin [td seq-8 #{3205}]]

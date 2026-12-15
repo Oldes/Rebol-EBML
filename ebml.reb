@@ -49,19 +49,49 @@ register-codec [
 		"Wraps an AV1 low overhead bitstream (OBUs) into a WebM file"
 		data [binary!] "AV1 OBUs, each frame starting with a temporal delimiter"
 		/fps rate [number!] "Frames per second (default 30)"
+		/times stamps [block!] "Time of each frame (milliseconds or time!), for a variable frame rate"
 	][
 		rate: any [rate 30]
 		frame-ms: 1000.0 / rate
 		units:  read-av1-temporal-units data
 		seq:    units/1
 		frames: units/3
+		count:  (length? frames) / 2
 		header: read-av1-sequence-header units/2
 		config: header/1  width: header/2  height: header/3
+
+		;; The time of each frame, in milliseconds.
+		frame-times: make block! count
+		either stamps [
+			if count <> length? stamps [
+				fail ajoin ["Expected " count " frame times, not " length? stamps]
+			]
+			foreach value stamps [
+				time: case [
+					time?   value [to integer! round 1000 * to decimal! value]
+					number? value [to integer! round value]
+					true [fail ajoin ["Invalid frame time: " mold/flat value]]
+				]
+				if all [not empty? frame-times  time < last frame-times][
+					fail "The frame times must not decrease"
+				]
+				append frame-times time
+			]
+			;; the last frame lasts as long as the one before it
+			duration: (last frame-times) + either count > 1 [
+				(last frame-times) - pick frame-times count - 1
+			][	frame-ms ]
+			default-duration: []  ;; the frame rate is variable
+		][
+			repeat n count [append frame-times to integer! round (n - 1) * frame-ms]
+			duration: frame-ms * count
+			default-duration: reduce [quote DefaultDuration: to integer! round 1000000000.0 / rate]
+		]
 
 		info: encode compose/deep [
 			Info: [
 				TimestampScale: 1000000  ;; milliseconds
-				Duration:   (frame-ms * ((length? frames) / 2))
+				Duration:   (to decimal! duration)
 				MuxingApp:  "Rebol/EBML"
 				WritingApp: "Rebol/EBML"
 			]
@@ -75,7 +105,7 @@ register-codec [
 					FlagLacing:      0
 					CodecID:         "V_AV1"
 					CodecPrivate:    (append config seq)
-					DefaultDuration: (to integer! round 1000000000.0 / rate)
+					(default-duration)
 					Video: [
 						PixelWidth:  (width)
 						PixelHeight: (height)
@@ -86,15 +116,15 @@ register-codec [
 
 		;; A new cluster starts at each key frame (and after 30 seconds, as the
 		;; times of its blocks are 16-bit).
-		clusters: copy []  ;; [time [Timestamp: time SimpleBlock: ...] ...]
+		clusters: copy []  ;; [time key? [Timestamp: time SimpleBlock: ...] ...]
 		cluster-time: none
 		n: 0
 		header: binary 4  ;; reused for the headers of the blocks
 		foreach [key? tu] frames [
-			time: to integer! round n * frame-ms
+			time: pick frame-times n: n + 1
 			if any [key?  none? cluster-time  time - cluster-time > 30000][
 				cluster-time: time
-				append/only append clusters time cluster: reduce [quote Timestamp: time]
+				append/only append append clusters time key? cluster: reduce [quote Timestamp: time]
 			]
 			rel:   time - cluster-time
 			flags: either key? [128][0]
@@ -107,7 +137,6 @@ register-codec [
 			block: make binary! 4 + length? tu
 			append append block header/buffer tu
 			append append cluster quote SimpleBlock: block
-			n: n + 1
 		]
 
 		;; The positions are relative to the start of the Segment's data, where
@@ -118,13 +147,14 @@ register-codec [
 		pos: seek-size + (length? info) + length? tracks
 		body: make binary! length? data
 		cues: make block! length? clusters
-		foreach [time cluster] clusters [
-			append cues compose/deep [
+		foreach [time key? cluster] clusters [
+			;; seeking can start only at a key frame
+			if key? [append cues compose/deep [
 				CuePoint: [
 					CueTime: (time)
 					CueTrackPositions: [CueTrack: 1  CueClusterPosition: (pos)]
 				]
-			]
+			]]
 			append body bin: encode reduce [quote Cluster: cluster]
 			pos: pos + length? bin
 		]
